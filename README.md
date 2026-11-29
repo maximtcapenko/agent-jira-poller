@@ -61,6 +61,20 @@ Each response includes a `key` field computed from `type` and `ticket_url`: the 
 
 `session_id` is never auto-resolved by the server. On `register_ticket` it's required — every ticket is tracked under some real session. On `list_tracked_tickets` it's optional, used as a plain filter: pass it to see one session's tickets, leave it out to see every session's. There's no `CLAUDE_CODE_SESSION_ID`-reading fallback on the server side at all: the server can't assume it's running as a local stdio subprocess sharing its caller's environment — MCP also supports remote transports (SSE/HTTP), where the server runs on a different machine with no access to the client's environment whatsoever. Session identity always comes from the explicit `session_id` argument. The *calling agent* is the one that should check its own environment (e.g. read `CLAUDE_CODE_SESSION_ID` if it is Claude Code) and pass that value through — which is exactly what the tool's description tells it to do.
 
+## Getting an agent to track tickets proactively
+
+The MCP tools work with any MCP-capable agent as-is — their descriptions already explain how to call them. `skills/track-tickets/SKILL.md` adds one more behavior on top: register a ticket automatically when the user shares a link and wants it tracked, instead of only when they explicitly ask for `register_ticket` by name.
+
+It follows the [Agent Skills](https://agentskills.io) convention (a `SKILL.md` with `name`/`description` frontmatter under a `skills/` directory), so it installs with either:
+
+```bash
+npx skills add maximtcapenko/agent-jira-poller
+# or
+gh skill install maximtcapenko/agent-jira-poller
+```
+
+Both support an `--agent`/`-a` flag (e.g. `claude-code`, `codex`, `gemini-cli`) to target a specific tool, and place the skill correctly for it.
+
 ## Tests
 
 ```bash
