@@ -1,6 +1,6 @@
 # agent-jira-poller
 
-An MCP server that lets agents register tickets they care about — Jira issues, GitHub pull requests, or GitLab merge requests — list what they're tracking, and check ticket status. A separate background poller keeps Jira ticket status up to date by calling the Jira REST API on a schedule.
+An MCP server that lets agents register tickets they care about — Jira issues, GitHub pull requests, or GitLab merge requests — list what they're tracking, and check ticket status. A separate background poller keeps ticket status up to date by calling the Jira, GitHub, and GitLab REST APIs on a schedule.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
 
@@ -10,11 +10,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how the pieces fit together.
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
-cp .env.example .env   # fill in JIRA_EMAIL and JIRA_API_TOKEN
+cp .env.example .env   # fill in JIRA_EMAIL, JIRA_API_TOKEN, and (optionally) GITHUB_TOKEN/GITLAB_TOKEN
 alembic upgrade head   # creates the database and applies all migrations
 ```
 
 `JIRA_API_TOKEN` is an Atlassian API token (create one at https://id.atlassian.com/manage-profile/security/api-tokens). This setup targets Jira Cloud.
+
+`GITHUB_TOKEN` and `GITLAB_TOKEN` are optional — personal access tokens, needed only to raise the poller above GitHub/GitLab's unauthenticated API rate limits. Without them, polling public PRs/MRs still works. This setup targets gitlab.com.
 
 ## Migrations
 
@@ -53,7 +55,7 @@ Stop the poller with Ctrl+C or `kill` (`SIGINT`/`SIGTERM`) — it finishes loggi
 - `list_tracked_tickets(session_id=None)` — list tickets tracked by that session, or every session's tickets if `session_id` is left out.
 - `get_ticket_status(ticket_url)` — return the last known status for a tracked ticket (as last written by the poller; not a live call). Not scoped to a session: any session can look up any tracked ticket by its URL, since the ticket's real status doesn't belong to whichever session registered it.
 
-Each response includes a `key` field computed from `type` and `ticket_url`: the Jira issue key (e.g. `PROJ-123`) for `type="jira"`, and `null` for `github`/`gitlab`. The poller currently only fetches status for `jira` tickets; `github`/`gitlab` tickets are tracked but their `status` stays `null`.
+Each response includes a `key` field computed from `type` and `ticket_url`: the Jira issue key (e.g. `PROJ-123`) for `type="jira"`, and `null` for `github`/`gitlab`. The poller fetches status for all three types — `status` is `open`, `closed`, or `merged` for `github`/`gitlab`.
 
 `agent_type` is one of `claude`, `codex`, `gemini` — enforced both in the tool schema (as an enum) and in the database (a `CHECK` constraint), so it can't drift into free text. `agent_info` stays free text for any extra detail. The tool's description tells the calling agent how to classify itself; see `src/agent_jira_poller/models.py` for the canonical list (`AGENT_TYPES`).
 
