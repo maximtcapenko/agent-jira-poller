@@ -1,0 +1,25 @@
+[project]
+name = "agent-jira-poller"
+version = "0.1.0"
+description = "MCP server that lets agents register Jira tickets to track, plus a background poller that keeps their status up to date."
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.2.0,<2",
+    "sqlalchemy>=2.0",
+    "httpx>=0.27",
+    "alembic>=1.13",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+agent-jira-poller-server = "agent_jira_poller.server:main"
+agent-jira-poller-poller = "agent_jira_poller.poller:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_jira_poller"]
