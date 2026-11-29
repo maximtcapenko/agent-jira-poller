@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "pre-commit>=3.0"]
 
 [project.scripts]
 agent-jira-poller-server = "agent_jira_poller.server:main"

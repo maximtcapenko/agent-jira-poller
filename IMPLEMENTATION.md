@@ -69,7 +69,7 @@ The ticket model was Jira-specific: `jira_url`, a stored `jira_key` parsed at re
 - Dropped `repository_url` entirely — a GitHub/GitLab ticket's URL *is* the repo-scoped PR/MR URL now, so a separate repo URL field no longer carries information.
 - Dropped the stored `jira_key` column. It only ever made sense for Jira tickets; `_serialize` in `server.py` now computes a `key` field in the response from `type` + `ticket_url` (via `parse_jira_url` for `type="jira"`), returning `null` for `github`/`gitlab`.
 - `(session_id, jira_key)` → `(session_id, ticket_url)` as the unique constraint, since `jira_key` no longer exists as a column to constrain on.
-- `poller.py` now only polls `type="jira"` rows — there's no status-fetching implementation for GitHub/GitLab yet, so those tickets are tracked but stay `status=NULL`.
+- `poller.py` only polled `type="jira"` rows at this point — there was no status-fetching implementation for GitHub/GitLab yet, so those tickets were tracked but stayed `status=NULL`. See section 11 for the GitHub client added later.
 - `get_ticket_status`'s lookup parameter changed from `jira_key` to `ticket_url`, since that's the field that's actually stored and unique-constrained now.
 
 Migration (`380aaa45c811`) needed `batch_alter_table` (SQLite table rebuild) for the column rename/drops and constraint changes, same as earlier constraint migrations. First attempt dropped and recreated `uq_session_ticket` inside one batch block and silently ended up with no unique constraint at all on the rebuilt table — SQLAlchemy's SQLite batch mode doesn't reliably replay a drop-then-recreate of a same-named constraint within a single batch. Fixed by splitting the rename/drop work and the unique-constraint recreation into two separate `batch_alter_table` blocks (two table rebuilds instead of one); verified upgrade → downgrade → upgrade against a real SQLite file afterward and inspected `sqlite_master` directly to confirm the constraint was actually there.
@@ -95,6 +95,24 @@ Extracted a new `agent_sessions` table (`session_id` primary key, `agent_type`, 
 
 Migration `69dfdabc65c7` backfills `agent_sessions` from the `tickets` rows that already existed, picking each session's *most recently updated* ticket's `agent_type` as the source of truth where a session had registered tickets under more than one `agent_type` (shouldn't happen going forward, but old data didn't enforce it). Verified with a real SQLite file seeded with exactly that conflicting case (`session-1` with one ticket as `claude`, a later one as `codex`) — backfill picked `codex`; downgrade rewrote both tickets back to the session's single current value (unavoidable information loss on downgrade, same tradeoff as any denormalize-on-downgrade). `alembic check` confirmed zero drift after re-upgrading.
 
+## 11. GitHub client
+
+Added `github_client.py`, mirroring `jira_client.py`'s shape: `parse_github_pr_url` extracts `(owner, repo, number)` from a PR URL via a regex on the path (`/{owner}/{repo}/pull/{number}`), raising `GithubUrlError` (parallel to `JiraUrlError`) on a non-URL or non-PR path. `fetch_status` calls `GET /repos/{owner}/{repo}/pulls/{number}` on the GitHub REST API and returns `"merged"` if `merged_at` is set, else the API's `state` (`"open"`/`"closed"`) — `state` alone can't distinguish merged from closed-without-merging, which matters for the deferred auto-stop-tracking logic.
+
+Unlike Jira, GitHub credentials are optional: `GITHUB_TOKEN` (new in `config.py`/`.env.example`) is sent as a `Bearer` header when set, but public PRs can be polled unauthenticated — it only raises the unauthenticated rate limit, so `fetch_status` doesn't raise if it's missing.
+
+`poller.py`'s `poll_once` now dispatches by `ticket.type` (`_fetch_ticket_status` picks `jira_client` or `github_client`) and queries `type IN ('jira', 'github')` instead of just `'jira'`. `gitlab` tickets are still tracked but never polled — there's no GitLab client yet.
+
+Added `tests/test_github_client.py` (URL parsing only, same pattern as `test_jira_client.py` — no live API calls in tests).
+
+## 12. GitLab client, and dict dispatch in the poller
+
+Added `gitlab_client.py`, same shape as `github_client.py`: `parse_gitlab_mr_url` extracts `(project_path, mr_iid)` from an MR URL (`/{project_path}/-/merge_requests/{iid}`, where `project_path` itself can contain slashes for a nested group/subgroup), raising `GitlabUrlError` on a non-URL or non-MR path. `fetch_status` calls `GET /api/v4/projects/{url-encoded project_path}/merge_requests/{iid}` on the GitLab REST API (gitlab.com) and returns `"merged"` if `merged_at` is set, else `"open"` if GitLab's own `state` is `"opened"` (normalized to match `github_client`'s vocabulary), else `state` as-is (`"closed"`/`"locked"`). `GITLAB_TOKEN` (new in `config.py`/`.env.example`) is optional, same rationale as `GITHUB_TOKEN` — sent as a `PRIVATE-TOKEN` header when set, not required for public MRs.
+
+Replaced `poller.py`'s if/elif dispatch (added in section 11) with a dict: `TICKET_STATUS_FETCHERS = {"jira": _fetch_jira_status, "github": _fetch_github_status, "gitlab": _fetch_gitlab_status}`, each value a small wrapper taking `ticket_url` and returning the status string (parse + fetch for that provider). `poll_once` now queries every ticket (no `type` filter needed, since all three types have a fetcher) and looks up `TICKET_STATUS_FETCHERS[ticket.type](ticket.ticket_url)` inside the existing per-ticket `try`/`except`.
+
+Added `tests/test_gitlab_client.py`, including a case for a nested-subgroup project path, mirroring `test_github_client.py`.
+
 ## Verified, not assumed
 
 Every claim above was checked directly rather than inferred:
@@ -105,7 +123,7 @@ Every claim above was checked directly rather than inferred:
 
 ## Current test coverage
 
-11 tests (`pytest`), covering: Jira URL parsing, register/list/get-status happy paths for both `jira` and `github` ticket types, update-not-duplicate on re-registration, session filtering, `register_ticket` requiring `session_id` (raises `TypeError` if omitted), `get_ticket_status` working with no session info at all, and `list_tracked_tickets` with no `session_id` listing every session's tickets.
+18 tests (`pytest`), covering: Jira, GitHub, and GitLab URL parsing, register/list/get-status happy paths for both `jira` and `github` ticket types, update-not-duplicate on re-registration, session filtering, `register_ticket` requiring `session_id` (raises `TypeError` if omitted), `get_ticket_status` working with no session info at all, and `list_tracked_tickets` with no `session_id` listing every session's tickets.
 
 ## Known loose ends
 

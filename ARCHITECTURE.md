@@ -6,12 +6,12 @@ Two independent processes share one SQLite database (via SQLAlchemy):
  agent/MCP client            agent-jira-poller-server         agent-jira-poller-poller
  ----------------            -------------------------        -------------------------
  register_ticket     ----->  write row (status=NULL)
- get_ticket_status    <----  read cached status                read all type="jira" rows
-                                                                 call Jira REST API per row
+ get_ticket_status    <----  read cached status                read all tickets
+                                                                 call Jira/GitHub/GitLab REST API per row
                                                                  write status + last_polled_at
 ```
 
-The MCP server never calls Jira itself — it only reads and writes the `tickets` table. This keeps tool calls fast and keeps Jira auth/rate limits isolated to one place: the poller. `get_ticket_status` returns whatever the poller last wrote, which may be up to `POLL_INTERVAL_SECONDS` old, and can be called from any session regardless of which session registered the ticket. The poller only polls `type="jira"` tickets — `github`/`gitlab` tickets are tracked but never polled, so their `status` stays `NULL`.
+The MCP server never calls Jira, GitHub, or GitLab itself — it only reads and writes the `tickets` table. This keeps tool calls fast and keeps auth/rate limits isolated to one place: the poller. `get_ticket_status` returns whatever the poller last wrote, which may be up to `POLL_INTERVAL_SECONDS` old, and can be called from any session regardless of which session registered the ticket. The poller dispatches each ticket to the right client by `type` (`TICKET_STATUS_FETCHERS` in `poller.py`).
 
 ## Data model
 
@@ -33,7 +33,7 @@ Four tables (see `src/agent_jira_poller/models.py`):
 | `agent_info` | free-text description of the agent, as given at registration |
 | `type` | what kind of ticket this is — one of `TICKET_TYPES` (`jira`, `github`, `gitlab`), enforced by a `CHECK` constraint |
 | `ticket_url` | the full URL the agent provided (a Jira issue, GitHub PR, or GitLab MR) |
-| `status` | last known status name, `NULL` until the poller's first pass (jira tickets only) |
+| `status` | last known status name, `NULL` until the poller's first pass |
 | `active` | whether the poller should keep polling this ticket, default `true`. Meant to be flipped to `false` once a ticket reaches a terminal state (PR merged, Jira status category "Done") — not wired up yet; see note below |
 | `last_polled_at` | when the poller last successfully updated this row |
 
@@ -53,8 +53,10 @@ There's no stored ticket key column — `_serialize` in `server.py` computes a `
 - `db.py` — SQLAlchemy engine/session setup, defaults to SQLite via `DATABASE_URL`.
 - `models.py` — the `AgentSession`, `Ticket`, `TicketChangelog`, and `ChangelogRead` ORM models.
 - `jira_client.py` — parses a Jira issue URL into `(base_url, key)`, and fetches an issue's status from the Jira Cloud REST API.
+- `github_client.py` — parses a GitHub pull request URL into `(owner, repo, number)`, and fetches its status (`open`/`closed`/`merged`) from the GitHub REST API.
+- `gitlab_client.py` — parses a GitLab merge request URL into `(project_path, mr_iid)`, and fetches its status (`open`/`closed`/`merged`) from the GitLab REST API.
 - `server.py` — the MCP server (FastMCP) exposing the three tools.
-- `poller.py` — a loop that re-fetches status for every tracked `type="jira"` ticket every `POLL_INTERVAL_SECONDS`.
+- `poller.py` — a loop that re-fetches status for every tracked ticket every `POLL_INTERVAL_SECONDS`, dispatching to the right client by `type` via `TICKET_STATUS_FETCHERS`.
 
 ## Session identity
 
@@ -75,12 +77,12 @@ So there is no auto-resolution on the server side at all, for any tool. `registe
 
 `agent_type` lives on `agent_sessions`, not on `tickets` — it's a property of the session, not of each ticket that session happens to register. `register_ticket` upserts the session's `agent_sessions` row (insert on first sighting, overwrite `agent_type` after), so a `session_id` always resolves to exactly one current `agent_type`, never a different value per ticket row. `_serialize` in `server.py` joins through `ticket.session_id` to read it for each response's `agent_type` field.
 
-## Why a separate poller instead of a live Jira call per tool call
+## Why a separate poller instead of a live Jira/GitHub/GitLab call per tool call
 
-Keeping Jira calls out of the MCP server means:
-- tool calls stay fast and don't fail if Jira is slow/down
-- Jira API rate limits are shouldered by one process polling on its own schedule, not by however many agents are calling `get_ticket_status`
-- the server has no Jira credentials in its hot path — only the poller needs them
+Keeping these calls out of the MCP server means:
+- tool calls stay fast and don't fail if Jira/GitHub/GitLab is slow/down
+- API rate limits are shouldered by one process polling on its own schedule, not by however many agents are calling `get_ticket_status`
+- the server has no Jira/GitHub/GitLab credentials in its hot path — only the poller needs them
 
 The tradeoff is staleness: status is only as fresh as the last poll.
 

@@ -2,9 +2,9 @@ import logging
 import signal
 import threading
 
+from . import github_client, gitlab_client, jira_client
 from .config import POLL_INTERVAL_SECONDS
 from .db import SessionLocal
-from .jira_client import fetch_status, parse_jira_url
 from .models import Ticket, utcnow
 
 logging.basicConfig(level=logging.INFO)
@@ -18,12 +18,33 @@ def _handle_stop_signal(signum, frame) -> None:
     stop_event.set()
 
 
+def _fetch_jira_status(ticket_url: str) -> str:
+    base_url, jira_key = jira_client.parse_jira_url(ticket_url)
+    return jira_client.fetch_status(base_url, jira_key)
+
+
+def _fetch_github_status(ticket_url: str) -> str:
+    owner, repo, number = github_client.parse_github_pr_url(ticket_url)
+    return github_client.fetch_status(owner, repo, number)
+
+
+def _fetch_gitlab_status(ticket_url: str) -> str:
+    project_path, mr_iid = gitlab_client.parse_gitlab_mr_url(ticket_url)
+    return gitlab_client.fetch_status(project_path, mr_iid)
+
+
+TICKET_STATUS_FETCHERS = {
+    "jira": _fetch_jira_status,
+    "github": _fetch_github_status,
+    "gitlab": _fetch_gitlab_status,
+}
+
+
 def poll_once() -> None:
     with SessionLocal() as db:
-        for ticket in db.query(Ticket).filter_by(type="jira").all():
+        for ticket in db.query(Ticket).all():
             try:
-                base_url, jira_key = parse_jira_url(ticket.ticket_url)
-                ticket.status = fetch_status(base_url, jira_key)
+                ticket.status = TICKET_STATUS_FETCHERS[ticket.type](ticket.ticket_url)
                 ticket.last_polled_at = utcnow()
             except Exception:
                 log.exception("failed to poll %s", ticket.ticket_url)
