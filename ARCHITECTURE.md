@@ -7,11 +7,13 @@ Two independent processes share one SQLite database (via SQLAlchemy):
  ----------------            -------------------------        -------------------------
  register_ticket     ----->  write row (status=NULL)
  get_ticket_status    <----  read cached status                read all tickets
-                                                                 call Jira/GitHub/GitLab REST API per row
+ get_ticket_changes   <----  read ticket_changelog              call Jira/GitHub/GitLab REST API per row
                                                                  write status + last_polled_at
+                                                                 diff against previous status/description/
+                                                                 comments, write ticket_changelog rows
 ```
 
-The MCP server never calls Jira, GitHub, or GitLab itself — it only reads and writes the `tickets` table. This keeps tool calls fast and keeps auth/rate limits isolated to one place: the poller. `get_ticket_status` returns whatever the poller last wrote, which may be up to `POLL_INTERVAL_SECONDS` old, and can be called from any session regardless of which session registered the ticket. The poller dispatches each ticket to the right client by `type` (`TICKET_STATUS_FETCHERS` in `poller.py`).
+The MCP server never calls Jira, GitHub, or GitLab itself — it only reads and writes the `tickets` and `ticket_changelog` tables. This keeps tool calls fast and keeps auth/rate limits isolated to one place: the poller. `get_ticket_status` returns whatever the poller last wrote, which may be up to `POLL_INTERVAL_SECONDS` old, and can be called from any session regardless of which session registered the ticket. The poller dispatches each ticket to the right client by `type` (`TICKET_DETAIL_FETCHERS` in `poller.py`), and on each pass records any status/description change and any new or edited comment as a `ticket_changelog` row (`apply_details` in `poller.py`) before overwriting the cached `status`/`description` on the `tickets` row itself. `get_ticket_changes` reads that same table back out for one ticket, same session scoping (or lack of it) as `get_ticket_status`; it's read-only — it doesn't write to `changelog_reads`, so it always returns the full recorded history, not just what's new.
 
 ## Data model
 
@@ -30,10 +32,11 @@ Four tables (see `src/agent_jira_poller/models.py`):
 | column | meaning |
 |---|---|
 | `session_id` | FK to `agent_sessions.session_id` — the session that registered the ticket, see "Session identity" below |
-| `agent_info` | free-text description of the agent, as given at registration |
+| `agent_info` | free-text note from the registering agent on *why* this ticket is being tracked, as given at registration — not a description of the agent itself; see "Agent identity" below |
 | `type` | what kind of ticket this is — one of `TICKET_TYPES` (`jira`, `github`, `gitlab`), enforced by a `CHECK` constraint |
 | `ticket_url` | the full URL the agent provided (a Jira issue, GitHub PR, or GitLab MR) |
 | `status` | last known status name, `NULL` until the poller's first pass |
+| `description` | last known description/body text, `NULL` until the poller's first pass — the poller's own cache, used only to detect the next change; not meant to be read directly, see `ticket_changelog` below |
 | `active` | whether the poller should keep polling this ticket, default `true`. Meant to be flipped to `false` once a ticket reaches a terminal state (PR merged, Jira status category "Done") — not wired up yet; see note below |
 | `last_polled_at` | when the poller last successfully updated this row |
 
@@ -41,22 +44,22 @@ There's no stored ticket key column — `_serialize` in `server.py` computes a `
 
 `(session_id, ticket_url)` is unique — registering the same ticket twice in the same session updates the existing row (e.g. refreshed `agent_info`) rather than creating a duplicate. `ticket_url` alone is *not* unique: two different sessions can each register the same real ticket, as two separate rows. `get_ticket_status` (see below) picks the most recently updated matching row when that happens.
 
-`ticket_changelog` — one row per detected change on a ticket (title/description/status changed, comment created/updated/deleted): `ticket_id` (FK to `tickets.id`), `field` (one of `CHANGELOG_FIELDS`), `change_type` (one of `CHANGELOG_CHANGE_TYPES`), `external_id` (the remote comment id, for `field="comment"` rows only — disambiguates which comment an edit/delete applies to), `old_value`/`new_value`, `created_at`.
+`ticket_changelog` — one row per detected change on a ticket (title/description/status changed, comment created/updated/deleted): `ticket_id` (FK to `tickets.id`), `field` (one of `CHANGELOG_FIELDS`), `change_type` (one of `CHANGELOG_CHANGE_TYPES`), `external_id` (the remote comment id, for `field="comment"` rows only — disambiguates which comment an edit/delete applies to), `external_updated_at` (the remote comment's own last-modified timestamp as reported by the provider — Jira's `updated`, GitHub's/GitLab's `updated_at` — for `field="comment"` rows only; it's how the poller tells a genuine edit from a re-fetch of the same comment, without comparing full bodies), `old_value`/`new_value`, `created_at`. Written by the poller's `apply_details` (`poller.py`): a `status`/`description` change is `"created"` the first time a ticket gets a non-`NULL` value and `"updated"` after that; for comments, an `external_id` not seen before is `"created"`, and one that's been seen but whose `external_updated_at` has moved on since the last recorded row for it is `"updated"` (each edit appends a new row — the changelog never mutates an earlier one). Comment deletes aren't detected (the `"deleted"` change type on `field="comment"` is schema only — a comment that disappears from the fetched list just stops showing up, nothing notices). `title` is also schema-only — `tickets` has no `title` column yet, so nothing can be diffed against for it.
 
 `changelog_reads` — one row per `(changelog_id, session_id)` read receipt: which session has seen which changelog entry, and when (`read_at`). Unique on that pair, so re-marking the same entry read is a no-op rather than a duplicate.
 
-`active`, `ticket_changelog`, and `changelog_reads` are schema only right now — nothing in `server.py` or `poller.py` reads or writes them yet. They exist ahead of the diffing/auto-stop logic that will use them.
+`active` and `changelog_reads` are schema only right now — nothing in `server.py` or `poller.py` reads or writes them yet. `get_ticket_changes` reads `ticket_changelog` but deliberately doesn't touch `changelog_reads`: it always returns the full history, not a "what's new since I last checked" diff, so there's nothing yet to mark as read.
 
 ## Modules
 
 - `config.py` — all configuration is environment variables, read once at import time.
 - `db.py` — SQLAlchemy engine/session setup, defaults to SQLite via `DATABASE_URL`.
 - `models.py` — the `AgentSession`, `Ticket`, `TicketChangelog`, and `ChangelogRead` ORM models.
-- `jira_client.py` — parses a Jira issue URL into `(base_url, key)`, and fetches an issue's status from the Jira Cloud REST API.
-- `github_client.py` — parses a GitHub pull request URL into `(owner, repo, number)`, and fetches its status (`open`/`closed`/`merged`) from the GitHub REST API.
-- `gitlab_client.py` — parses a GitLab merge request URL into `(project_path, mr_iid)`, and fetches its status (`open`/`closed`/`merged`) from the GitLab REST API.
+- `jira_client.py` — parses a Jira issue URL into `(base_url, key)`, and `fetch_details` fetches an issue's status, description, and comments from the Jira Cloud REST API (`/rest/api/2/`, not `/3/`, specifically so description/comment bodies come back as plain strings instead of Atlassian Document Format objects).
+- `github_client.py` — parses a GitHub pull request URL into `(owner, repo, number)`, and `fetch_details` fetches its status (`open`/`closed`/`merged`), body (as `description`), and issue comments from the GitHub REST API.
+- `gitlab_client.py` — parses a GitLab merge request URL into `(project_path, mr_iid)`, and `fetch_details` fetches its status (`open`/`closed`/`merged`), description, and notes (as `comments`, filtering out GitLab's system-generated notes) from the GitLab REST API.
 - `server.py` — the MCP server (FastMCP) exposing the three tools.
-- `poller.py` — a loop that re-fetches status for every tracked ticket every `POLL_INTERVAL_SECONDS`, dispatching to the right client by `type` via `TICKET_STATUS_FETCHERS`.
+- `poller.py` — a loop that re-fetches status/description/comments for every tracked ticket every `POLL_INTERVAL_SECONDS`, dispatching to the right client by `type` via `TICKET_DETAIL_FETCHERS`, then diffing the result against the cached row and writing `ticket_changelog` entries for anything new (`apply_details`).
 
 ## Session identity
 
@@ -73,7 +76,7 @@ So there is no auto-resolution on the server side at all, for any tool. `registe
 
 ## Agent identity
 
-`agent_type` identifies which kind of agent is calling, as a closed set (`AGENT_TYPES` in `models.py`) rather than free text — `agent_info` already covers open-ended detail, so `agent_type` exists specifically to be queryable and can't drift into inconsistent strings like "Claude Code" vs "claude-code" vs "Claude". It's enforced twice: as an `enum` in the tool's JSON schema (so a calling agent can only pick a listed value) and as a `CHECK` constraint on the `agent_sessions.agent_type` column (so nothing bypassing the tool, e.g. a direct DB write, can violate it either). The tool's parameter description tells the calling model how to classify itself (e.g. "'claude' if you are Claude or Claude Code") rather than just listing the options, since an LLM filling in this field is answering "what am I", not picking from a menu it already understands.
+`agent_type` identifies which kind of agent is calling, as a closed set (`AGENT_TYPES` in `models.py`) rather than free text — `agent_info` is for open-ended detail (specifically, why this ticket is being tracked, not what the agent is), so `agent_type` exists specifically to be queryable and can't drift into inconsistent strings like "Claude Code" vs "claude-code" vs "Claude". It's enforced twice: as an `enum` in the tool's JSON schema (so a calling agent can only pick a listed value) and as a `CHECK` constraint on the `agent_sessions.agent_type` column (so nothing bypassing the tool, e.g. a direct DB write, can violate it either). The tool's parameter description tells the calling model how to classify itself (e.g. "'claude' if you are Claude or Claude Code") rather than just listing the options, since an LLM filling in this field is answering "what am I", not picking from a menu it already understands.
 
 `agent_type` lives on `agent_sessions`, not on `tickets` — it's a property of the session, not of each ticket that session happens to register. `register_ticket` upserts the session's `agent_sessions` row (insert on first sighting, overwrite `agent_type` after), so a `session_id` always resolves to exactly one current `agent_type`, never a different value per ticket row. `_serialize` in `server.py` joins through `ticket.session_id` to read it for each response's `agent_type` field.
 

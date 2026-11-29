@@ -1,5 +1,9 @@
 import os
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./jira_poller.db")
 
 JIRA_EMAIL = os.getenv("JIRA_EMAIL")
