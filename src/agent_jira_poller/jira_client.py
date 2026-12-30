@@ -23,14 +23,28 @@ def parse_jira_url(jira_url: str) -> tuple[str, str]:
     return base_url, match.group(1)
 
 
-def fetch_status(base_url: str, jira_key: str) -> str:
+def fetch_details(base_url: str, jira_key: str) -> dict:
     if not JIRA_EMAIL or not JIRA_API_TOKEN:
         raise RuntimeError("JIRA_EMAIL and JIRA_API_TOKEN must be set to poll Jira")
     response = httpx.get(
-        f"{base_url}/rest/api/3/issue/{jira_key}",
-        params={"fields": "status"},
+        f"{base_url}/rest/api/2/issue/{jira_key}",
+        params={"fields": "status,description,comment"},
         auth=(JIRA_EMAIL, JIRA_API_TOKEN),
         timeout=10.0,
     )
     response.raise_for_status()
-    return response.json()["fields"]["status"]["name"]
+    fields = response.json()["fields"]
+    return {
+        "status": fields["status"]["name"],
+        "description": fields.get("description"),
+        "comments": [
+            {
+                "id": comment["id"],
+                "author": comment["author"]["displayName"],
+                "body": comment["body"],
+                "created_at": comment["created"],
+                "updated_at": comment["updated"],
+            }
+            for comment in fields.get("comment", {}).get("comments", [])
+        ],
+    }

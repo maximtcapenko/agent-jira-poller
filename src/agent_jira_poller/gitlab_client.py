@@ -23,18 +23,40 @@ def parse_gitlab_mr_url(mr_url: str) -> tuple[str, str]:
     return project_path, iid
 
 
-def fetch_status(project_path: str, mr_iid: str) -> str:
+def fetch_details(project_path: str, mr_iid: str) -> dict:
     headers = {}
     if GITLAB_TOKEN:
         headers["PRIVATE-TOKEN"] = GITLAB_TOKEN
     encoded_path = quote(project_path, safe="")
-    response = httpx.get(
+
+    mr_response = httpx.get(
         f"https://gitlab.com/api/v4/projects/{encoded_path}/merge_requests/{mr_iid}",
         headers=headers,
         timeout=10.0,
     )
-    response.raise_for_status()
-    data = response.json()
-    if data["merged_at"]:
-        return "merged"
-    return "open" if data["state"] == "opened" else data["state"]
+    mr_response.raise_for_status()
+    mr_data = mr_response.json()
+    if mr_data["merged_at"]:
+        status = "merged"
+    else:
+        status = "open" if mr_data["state"] == "opened" else mr_data["state"]
+
+    notes_response = httpx.get(
+        f"https://gitlab.com/api/v4/projects/{encoded_path}/merge_requests/{mr_iid}/notes",
+        headers=headers,
+        timeout=10.0,
+    )
+    notes_response.raise_for_status()
+    comments = [
+        {
+            "id": str(note["id"]),
+            "author": note["author"]["username"],
+            "body": note["body"],
+            "created_at": note["created_at"],
+            "updated_at": note["updated_at"],
+        }
+        for note in notes_response.json()
+        if not note.get("system")
+    ]
+
+    return {"status": status, "description": mr_data["description"], "comments": comments}

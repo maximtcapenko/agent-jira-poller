@@ -1,5 +1,9 @@
 import logging
+import os
 import signal
+import threading
+import time
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -7,7 +11,7 @@ from pydantic import Field
 
 from .db import SessionLocal
 from .jira_client import JiraUrlError, parse_jira_url
-from .models import AGENT_TYPES, TICKET_TYPES, AgentSession, Ticket
+from .models import AGENT_TYPES, TICKET_TYPES, AgentSession, Ticket, TicketChangelog
 
 AgentType = Literal[AGENT_TYPES]
 TicketType = Literal[TICKET_TYPES]
@@ -41,7 +45,17 @@ def register_ticket(
             )
         ),
     ],
-    agent_info: Annotated[str, Field(description="Free-text description of the calling agent, for your own later reference.")],
+    agent_info: Annotated[
+        str,
+        Field(
+            description=(
+                "Free-text note for your own later reference. Include why you're tracking this ticket "
+                "(what the user asked for, what you're watching for) - not just a description of "
+                "yourself - so that a later session checking this ticket's changes has that context "
+                "without needing to re-read this conversation."
+            )
+        ),
+    ],
     ticket_url: Annotated[str, Field(description="The full URL of the ticket to track, e.g. a Jira issue, GitHub pull request, or GitLab merge request URL.")],
     session_id: RequiredSessionId,
 ) -> dict:
@@ -111,6 +125,53 @@ def get_ticket_status(
         return _serialize(db, ticket)
 
 
+@mcp.tool()
+def get_ticket_changes(
+    ticket_url: Annotated[str, Field(description="The full URL of the tracked ticket, as passed to register_ticket.")],
+) -> dict:
+    """List recorded changes for a tracked ticket: status/description changes, and new or edited comments.
+
+    Read-only - does not mark anything as seen, so repeated calls return the same
+    full history. Not scoped to a session, same as get_ticket_status: if more than
+    one session tracks this ticket_url, this reads the most recently updated one.
+    """
+    with SessionLocal() as db:
+        ticket = (
+            db.query(Ticket)
+            .filter_by(ticket_url=ticket_url)
+            .order_by(Ticket.updated_at.desc())
+            .first()
+        )
+        if ticket is None:
+            return {"error": f"ticket {ticket_url} is not tracked by any session"}
+        entries = (
+            db.query(TicketChangelog)
+            .filter_by(ticket_id=ticket.id)
+            .order_by(TicketChangelog.created_at)
+            .all()
+        )
+        return {"ticket_url": ticket_url, "changes": [_serialize_changelog(e) for e in entries]}
+
+
+def _isoformat_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+def _serialize_changelog(entry: TicketChangelog) -> dict:
+    return {
+        "field": entry.field,
+        "change_type": entry.change_type,
+        "external_id": entry.external_id,
+        "old_value": entry.old_value,
+        "new_value": entry.new_value,
+        "created_at": _isoformat_utc(entry.created_at),
+    }
+
+
 def _serialize(db, ticket: Ticket) -> dict:
     session = db.get(AgentSession, ticket.session_id)
     return {
@@ -121,8 +182,8 @@ def _serialize(db, ticket: Ticket) -> dict:
         "agent_type": session.agent_type if session else None,
         "agent_info": ticket.agent_info,
         "status": ticket.status,
-        "last_polled_at": ticket.last_polled_at.isoformat() if ticket.last_polled_at else None,
-        "created_at": ticket.created_at.isoformat(),
+        "last_polled_at": _isoformat_utc(ticket.last_polled_at),
+        "created_at": _isoformat_utc(ticket.created_at),
     }
 
 
@@ -133,17 +194,28 @@ def _ticket_key(ticket: Ticket) -> str | None:
     return key
 
 
-def _raise_shutdown(signum, frame):
-    raise KeyboardInterrupt
+PARENT_CHECK_INTERVAL_SECONDS = 5
+
+
+def _exit_on_signal(signum, frame):
+    # A normal exit waits for the thread blocked reading stdin, which only
+    # returns once the client sends data or closes the pipe. SQLite rolls back
+    # any transaction left open, so exiting immediately is safe.
+    os._exit(0)
+
+
+def _exit_when_orphaned(parent_pid: int) -> None:
+    while os.getppid() == parent_pid:
+        time.sleep(PARENT_CHECK_INTERVAL_SECONDS)
+    os._exit(0)
 
 
 def main() -> None:
-    signal.signal(signal.SIGTERM, _raise_shutdown)
+    signal.signal(signal.SIGTERM, _exit_on_signal)
+    signal.signal(signal.SIGINT, _exit_on_signal)
+    threading.Thread(target=_exit_when_orphaned, args=(os.getppid(),), daemon=True).start()
     log.info("starting MCP server")
-    try:
-        mcp.run()
-    except KeyboardInterrupt:
-        log.info("shutting down")
+    mcp.run()
 
 
 if __name__ == "__main__":
