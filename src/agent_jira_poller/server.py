@@ -1,5 +1,8 @@
 import logging
+import os
 import signal
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
@@ -191,17 +194,28 @@ def _ticket_key(ticket: Ticket) -> str | None:
     return key
 
 
-def _raise_shutdown(signum, frame):
-    raise KeyboardInterrupt
+PARENT_CHECK_INTERVAL_SECONDS = 5
+
+
+def _exit_on_signal(signum, frame):
+    # A normal exit waits for the thread blocked reading stdin, which only
+    # returns once the client sends data or closes the pipe. SQLite rolls back
+    # any transaction left open, so exiting immediately is safe.
+    os._exit(0)
+
+
+def _exit_when_orphaned(parent_pid: int) -> None:
+    while os.getppid() == parent_pid:
+        time.sleep(PARENT_CHECK_INTERVAL_SECONDS)
+    os._exit(0)
 
 
 def main() -> None:
-    signal.signal(signal.SIGTERM, _raise_shutdown)
+    signal.signal(signal.SIGTERM, _exit_on_signal)
+    signal.signal(signal.SIGINT, _exit_on_signal)
+    threading.Thread(target=_exit_when_orphaned, args=(os.getppid(),), daemon=True).start()
     log.info("starting MCP server")
-    try:
-        mcp.run()
-    except KeyboardInterrupt:
-        log.info("shutting down")
+    mcp.run()
 
 
 if __name__ == "__main__":
